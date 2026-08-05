@@ -1,0 +1,13 @@
+{
+  "name": "douyin-saved-collections-skill",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Local scripts bundled with the Douyin Saved Collections Codex skill.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright-core": "^1.55.0"
+  }
+}

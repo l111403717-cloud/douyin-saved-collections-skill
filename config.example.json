@@ -1,0 +1,14 @@
+{
+  "source_page": "https://www.douyin.com/user/self?from_tab_name=main&showSubTab=favorite_folder&showTab=favorite_collection",
+  "profile_dir": "C:\\Users\\YOUR_USER\\AppData\\Local\\douyin-saved-collections\\chrome-profile",
+  "profile_name": "Default",
+  "chrome_executable": "",
+  "headless": true,
+  "data_dir": "C:\\Users\\YOUR_USER\\Documents\\douyin-saved-collections-data",
+  "folders": ["实习", "cc插件"],
+  "max_scrolls": 12,
+  "pipeline_command": {
+    "file_path": "",
+    "arguments": []
+  }
+}
