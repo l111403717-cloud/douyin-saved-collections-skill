@@ -16,7 +16,7 @@ Use this skill to keep selected Douyin saved folders in a local JSON store. Firs
 
 ## Setup
 
-1. Install Node.js 20+ and run `npm install` in the skill directory.
+1. Install Node.js 20+ and run `npm ci` in the skill directory.
 2. Run `pwsh -File scripts/setup.ps1 -ConfigPath <outside-repo-config>` to create a local configuration file from `config.example.json`.
 3. Edit the local configuration. Set a dedicated `profile_dir` and a `data_dir` outside the repository. Keep the default folders `实习` and `cc插件`, or replace them.
 4. Run `pwsh -File scripts/login.ps1 -ConfigPath <local-config>`. Sign in in the visible browser, then press Enter in the terminal to save the session.
@@ -39,4 +39,4 @@ The task runs the same synchronous script and skips when another run holds the l
 
 ## Result Contract
 
-`runtime/saved-collections-sync.json` is written outside the repository. It records `running`, `completed`, or `failed`, the current stage, per-folder added IDs, and the optional pipeline result. Read this file rather than inferring a result from console output.
+`runtime/saved-collections-sync.json` is written outside the repository. It records `running`, `completed`, `partial`, or `failed`, the current stage, per-folder added IDs, and the optional pipeline result. A `partial` result means the page count was unavailable or did not match the fetched count; the pipeline is skipped and historical items are not marked removed. Failures save a screenshot, HTML snapshot, and error JSON under `runtime/failures/`.

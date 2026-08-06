@@ -5,6 +5,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $syncScript = Join-Path $PSScriptRoot 'sync-saved-collection.mjs'
+$validator = Join-Path $PSScriptRoot 'validate-config.mjs'
+$runState = $null
 
 function Write-AtomicJson([string]$Path, [object]$Value) {
     $directory = Split-Path -Parent $Path
@@ -23,10 +25,19 @@ function Set-State([string]$Status, [string]$Stage, [string]$Message) {
     Write-AtomicJson $statePath $runState
 }
 
+function Get-LockInfo([string]$Path) {
+    try { return Get-Content -LiteralPath $Path -Raw -Encoding utf8 | ConvertFrom-Json } catch { return $null }
+}
+
+function Test-ProcessAlive([object]$ProcessId) {
+    $numericId = 0
+    return [int]::TryParse([string]$ProcessId, [ref]$numericId) -and $null -ne (Get-Process -Id $numericId -ErrorAction SilentlyContinue)
+}
+
 if (-not (Test-Path -LiteralPath $ConfigPath)) { throw "Config not found: $ConfigPath" }
-$config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding utf8 | ConvertFrom-Json
-if (-not $config.data_dir) { throw 'Config data_dir is required.' }
-if (-not @($config.folders).Count) { throw 'Config folders must contain at least one saved folder name.' }
+$validationOutput = & node $validator --config $ConfigPath 2>&1
+if ($LASTEXITCODE -ne 0) { throw "Invalid config: $($validationOutput | Out-String)" }
+$config = ($validationOutput | Out-String) | ConvertFrom-Json
 
 $dataDir = [IO.Path]::GetFullPath([string]$config.data_dir)
 $runtimeDir = Join-Path $dataDir 'runtime'
@@ -35,18 +46,17 @@ $lockPath = Join-Path $runtimeDir 'saved-collections-sync.lock'
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 
 if (Test-Path -LiteralPath $lockPath) {
-    $age = (Get-Date) - (Get-Item -LiteralPath $lockPath).LastWriteTime
-    if ($age.TotalHours -gt 12) {
-        Remove-Item -LiteralPath $lockPath -Force
-    } else {
-        throw "A sync lock already exists: $lockPath"
+    $existingLock = Get-LockInfo $lockPath
+    if ($existingLock -and (Test-ProcessAlive $existingLock.process_id)) {
+        throw "A sync lock is held by live process $($existingLock.process_id): $lockPath"
     }
+    Remove-Item -LiteralPath $lockPath -Force
 }
 
 $lockStream = $null
 try {
-    $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    $lockText = "pid=$PID`nstarted_at=$((Get-Date).ToString('o'))`n"
+    $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    $lockText = [ordered]@{ process_id = $PID; started_at = (Get-Date).ToString('o') } | ConvertTo-Json
     $lockBytes = [Text.Encoding]::UTF8.GetBytes($lockText)
     $lockStream.Write($lockBytes, 0, $lockBytes.Length)
     $lockStream.Flush()
@@ -67,16 +77,20 @@ try {
     $results = @()
     foreach ($folder in @($config.folders)) {
         Set-State 'running' "sync:$folder" "Synchronizing $folder"
-        $raw = & node $syncScript --config $ConfigPath --folder $folder
-        if ($LASTEXITCODE -ne 0) { throw "Collection sync failed for $folder (exit code $LASTEXITCODE)." }
-        $summary = $raw | ConvertFrom-Json
+        $raw = & node $syncScript --config $ConfigPath --folder $folder 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Collection sync failed for $folder (exit code $LASTEXITCODE): $($raw | Out-String)" }
+        $summary = ($raw | Out-String) | ConvertFrom-Json
         $results += $summary
         $runState.folders = $results
         $runState.total_new = @($results | Measure-Object -Property added_count -Sum).Sum
         Set-State 'running' "synced:$folder" "Synchronized $folder"
     }
 
-    if ($runState.total_new -gt 0 -and $config.pipeline_command -and $config.pipeline_command.file_path) {
+    $partialFolders = @($results | Where-Object { $_.status -eq 'partial' })
+    if ($partialFolders.Count -gt 0) {
+        $runState.pipeline = [ordered]@{ status = 'skipped'; reason = 'partial_sync'; folders = @($partialFolders.folder) }
+        Set-State 'partial' 'partial' 'One or more folders did not match their declared item count; pipeline skipped'
+    } elseif ($runState.total_new -gt 0 -and $config.pipeline_command -and $config.pipeline_command.file_path) {
         $commandPath = [string]$config.pipeline_command.file_path
         if (-not (Test-Path -LiteralPath $commandPath)) { throw "Configured pipeline command was not found: $commandPath" }
         Set-State 'running' 'pipeline' 'Running configured local post-sync pipeline'
@@ -99,7 +113,9 @@ try {
         $runState.pipeline = [ordered]@{ status = 'skipped'; reason = 'no_pipeline_command' }
     }
 
-    Set-State 'completed' 'completed' 'Saved-collection synchronization completed'
+    if ($runState.status -ne 'partial') {
+        Set-State 'completed' 'completed' 'Saved-collection synchronization completed'
+    }
     $runState | ConvertTo-Json -Depth 12
 } catch {
     if ($null -ne $runState) {

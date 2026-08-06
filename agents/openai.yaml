@@ -1,4 +1,4 @@
 interface:
   display_name: "Douyin Saved Collections"
   short_description: "Sync Douyin saved folders into a local learning library."
-  default_prompt: "Set up and run a private Douyin saved-collections sync."
+  default_prompt: "Use $douyin-saved-collections to set up and run a private Douyin saved-collections sync."

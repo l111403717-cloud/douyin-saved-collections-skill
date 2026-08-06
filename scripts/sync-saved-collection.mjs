@@ -3,6 +3,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
+import { assertSafeFolderName, reconcileCollection, text, validateConfig } from './sync-utils.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright-core');
@@ -10,10 +11,6 @@ const { chromium } = require('playwright-core');
 function option(name, fallback = '') {
   const index = process.argv.indexOf(name);
   return index >= 0 ? (process.argv[index + 1] || '') : fallback;
-}
-
-function text(value) {
-  return String(value || '').replace(/\s+/g, ' ').trim();
 }
 
 function escapeRegExp(value) {
@@ -64,43 +61,78 @@ async function displayedFolderCount(page, folderName) {
       const match = (current.innerText || '').replace(/\s+/g, ' ').trim().match(expression);
       if (match) return Number(match[1]);
     }
-    return 0;
+    return null;
   }, { name: folderName, pattern: `^${escaped}\\s*共\\s*(\\d+)\\s*作品$` });
 }
 
+async function assertAuthenticated(context) {
+  const cookies = await context.cookies('https://www.douyin.com');
+  const now = Date.now() / 1000;
+  const authCookie = cookies.find(cookie => ['sessionid', 'sessionid_ss', 'sid_tt'].includes(cookie.name)
+    && cookie.value
+    && (cookie.expires <= 0 || cookie.expires > now));
+  if (!authCookie) throw new Error('No valid Douyin session cookie was saved. Complete the browser login before pressing Enter.');
+  return authCookie.name;
+}
+
 async function waitForEnter() {
-  process.stdout.write('Sign in to Douyin in the browser, then press Enter here to finish.\n');
+  process.stdout.write('Sign in to Douyin in the browser, then press Enter here to validate and save the session.\n');
   process.stdin.resume();
   await once(process.stdin, 'data');
 }
 
+async function saveDiagnostics({ page, error, config, label }) {
+  const safeLabel = label ? assertSafeFolderName(label).replace(/\s+/gu, '_') : 'login';
+  const stamp = new Date().toISOString().replace(/[:.]/gu, '-');
+  const directory = path.join(config.data_dir, 'runtime', 'failures', `${stamp}-${safeLabel}`);
+  await fs.mkdir(directory, { recursive: true });
+  const writes = [fs.writeFile(path.join(directory, 'error.json'), JSON.stringify({
+    occurred_at: new Date().toISOString(),
+    message: error.message,
+    stack: error.stack || '',
+  }, null, 2) + '\n', 'utf8')];
+  if (page) {
+    writes.push(page.screenshot({ path: path.join(directory, 'page.png'), fullPage: true }).catch(() => {}));
+    writes.push(page.content().then(html => fs.writeFile(path.join(directory, 'page.html'), html, 'utf8')).catch(() => {}));
+  }
+  await Promise.all(writes);
+  return directory;
+}
+
 const configPath = option('--config');
-const folderName = text(option('--folder'));
+const requestedFolder = option('--folder');
 const loginMode = process.argv.includes('--login');
 if (!configPath) throw new Error('Usage: node sync-saved-collection.mjs --config <path> [--folder <name> | --login]');
-if (!loginMode && !folderName) throw new Error('A saved folder name is required unless --login is used.');
+if (!loginMode && !requestedFolder) throw new Error('A saved folder name is required unless --login is used.');
 
-const config = JSON.parse(await fs.readFile(configPath, 'utf8'));
-if (!text(config.profile_dir)) throw new Error('Config profile_dir is required.');
-if (!text(config.data_dir)) throw new Error('Config data_dir is required.');
-const chromePath = findChrome(config);
-if (!chromePath) throw new Error('Chrome or Edge was not found. Set chrome_executable in the private config if necessary.');
-
-const sourcePage = text(config.source_page) || 'https://www.douyin.com/user/self?from_tab_name=main&showSubTab=favorite_folder&showTab=favorite_collection';
-const context = await chromium.launchPersistentContext(path.resolve(config.profile_dir), {
-  executablePath: chromePath,
-  headless: loginMode ? false : config.headless !== false,
-  viewport: { width: 1280, height: 900 },
-  args: ['--disable-blink-features=AutomationControlled', `--profile-directory=${text(config.profile_name) || 'Default'}`],
-});
-
+let context;
+let page;
+let config;
+let folderName;
 try {
-  const page = context.pages()[0] || await context.newPage();
-  await page.goto(sourcePage, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  config = validateConfig(JSON.parse(await fs.readFile(configPath, 'utf8')));
+  folderName = loginMode ? '' : assertSafeFolderName(requestedFolder);
+  if (!loginMode && !config.folders.includes(folderName)) {
+    throw new Error(`Saved folder is not listed in the private config: ${folderName}`);
+  }
+  const chromePath = findChrome(config);
+  if (!chromePath) throw new Error('Chrome or Edge was not found. Set chrome_executable in the private config if necessary.');
+
+  context = await chromium.launchPersistentContext(config.profile_dir, {
+    executablePath: chromePath,
+    headless: loginMode ? false : config.headless !== false,
+    viewport: { width: 1280, height: 900 },
+    args: ['--disable-blink-features=AutomationControlled', `--profile-directory=${text(config.profile_name) || 'Default'}`],
+  });
+  page = context.pages()[0] || await context.newPage();
+  await page.goto(config.source_page, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
   if (loginMode) {
     await waitForEnter();
-    process.stdout.write(JSON.stringify({ status: 'login_saved', profile_dir: path.resolve(config.profile_dir) }) + '\n');
+    const authCookie = await assertAuthenticated(context);
+    process.stdout.write(JSON.stringify({ status: 'login_saved', profile_dir: config.profile_dir, auth_cookie: authCookie }) + '\n');
   } else {
+    await assertAuthenticated(context);
     await page.waitForTimeout(1500);
     const folder = page.getByText(folderName, { exact: true });
     if (await folder.count() !== 1) throw new Error(`Saved collection folder was not uniquely found: ${folderName}`);
@@ -112,19 +144,18 @@ try {
     const seen = new Map();
     let unchangedRounds = 0;
     let previousCount = 0;
-    const maxScrolls = Math.max(1, Math.min(25, Number(config.max_scrolls) || 12));
-    for (let round = 0; round < maxScrolls && unchangedRounds < 3; round += 1) {
+    for (let round = 0; round < config.max_scrolls && unchangedRounds < 3; round += 1) {
       for (const card of await page.evaluate(collectionCards)) {
         const record = recordFromCard(card);
         if (record) seen.set(record.video_id, record);
       }
-      if (declaredCount > 0 && seen.size >= declaredCount) break;
+      if (declaredCount !== null && seen.size >= declaredCount) break;
       if (seen.size === previousCount) unchangedRounds += 1;
       else {
         unchangedRounds = 0;
         previousCount = seen.size;
       }
-      if (round + 1 < maxScrolls && unchangedRounds < 3) {
+      if (round + 1 < config.max_scrolls && unchangedRounds < 3) {
         await page.evaluate(() => {
           const list = Array.from(document.querySelectorAll('ul'))
             .map(node => ({ node, count: node.querySelectorAll(':scope > li a[href*="/video/"], :scope > li a[href*="/note/"]').length }))
@@ -137,52 +168,26 @@ try {
       }
     }
 
-    if (!seen.size) throw new Error(`No video or note cards were found in collection: ${folderName}`);
-    const dataDir = path.resolve(config.data_dir);
-    const manifestPath = path.join(dataDir, 'collections', folderName, 'videos.json');
+    const manifestPath = path.join(config.data_dir, 'collections', folderName, 'videos.json');
     const existing = fsSync.existsSync(manifestPath)
       ? JSON.parse(await fs.readFile(manifestPath, 'utf8'))
-      : { folder_name: folderName, source_page: sourcePage, videos: [] };
-    const knownById = new Map((existing.videos || []).map(item => [String(item.video_id), item]));
-    const discovered = [...seen.values()];
-    const added = discovered.filter(item => !knownById.has(item.video_id));
-    const retained = (existing.videos || []).filter(item => !seen.has(String(item.video_id)));
-    const now = new Date().toISOString();
-    const updated = {
-      ...existing,
-      folder_name: folderName,
-      source_page: sourcePage,
-      collected_at: now,
-      last_synced_at: now,
-      last_sync_visible_count: discovered.length,
-      expected_count: declaredCount || discovered.length,
-      collected_count: discovered.length + retained.length,
-      missing_count: Math.max(0, (declaredCount || discovered.length) - discovered.length),
-      videos: [
-        ...discovered.map(item => ({
-          ...knownById.get(item.video_id),
-          ...item,
-          folder_name: folderName,
-          discovered_at: knownById.get(item.video_id)?.discovered_at || now,
-          last_seen_at: now,
-        })),
-        ...retained,
-      ],
-    };
+      : { folder_name: folderName, source_page: config.source_page, videos: [] };
+    const result = reconcileCollection(existing, {
+      folderName,
+      sourcePage: config.source_page,
+      declaredCount,
+      discovered: [...seen.values()],
+    });
     await fs.mkdir(path.dirname(manifestPath), { recursive: true });
     const temporaryPath = `${manifestPath}.${process.pid}.tmp`;
-    await fs.writeFile(temporaryPath, JSON.stringify(updated, null, 2) + '\n', 'utf8');
+    await fs.writeFile(temporaryPath, JSON.stringify(result.manifest, null, 2) + '\n', 'utf8');
     await fs.rename(temporaryPath, manifestPath);
-    process.stdout.write(JSON.stringify({
-      folder: folderName,
-      discovered_count: discovered.length,
-      added_count: added.length,
-      added_ids: added.map(item => item.video_id),
-      expected_count: updated.expected_count,
-      missing_count: updated.missing_count,
-      manifest: manifestPath,
-    }) + '\n');
+    process.stdout.write(JSON.stringify({ ...result.summary, manifest: manifestPath }) + '\n');
   }
+} catch (error) {
+  const diagnostics = config ? await saveDiagnostics({ page, error, config, label: folderName }) : null;
+  if (diagnostics) throw new Error(`${error.message}\nDiagnostics saved to: ${diagnostics}`);
+  throw error;
 } finally {
-  await context.close();
+  if (context) await context.close();
 }

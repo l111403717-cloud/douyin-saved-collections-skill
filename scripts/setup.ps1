@@ -22,5 +22,5 @@ if (-not $node) { throw 'Node.js 20 or later is required. Install Node.js, then 
 Write-Output "Node: $(& $node.Source --version)"
 
 if (-not (Test-Path -LiteralPath (Join-Path $skillRoot 'node_modules\playwright-core'))) {
-    Write-Warning 'Dependencies are not installed. Run npm install in the skill directory before login or sync.'
+    Write-Warning 'Dependencies are not installed. Run npm ci in the skill directory before login or sync.'
 }
